@@ -3,11 +3,10 @@
 const GOOGLE_CERTS_URL =
   "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
 
-// In-memory rate limit map per UID (per isolate instance)
 const rateLimitMap = new Map();
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQUESTS = 12;
-const MAX_UPLOAD_BYTES = 2 * 1024 * 1024; // Processed JPEG should be ~80-100 KB; cap at 2 MB
+const MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
 
 function jsonResponse(payload, status = 200, corsHeaders = {}) {
   return new Response(JSON.stringify(payload), {
@@ -63,51 +62,48 @@ function x509PemToDer(pem) {
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
-  return bytes.buffer;
+  return bytes;
 }
 
-function extractSubjectPublicKeyInfoFromX509(derBuffer) {
-  // Parse ASN.1 X.509 Certificate -> TBSCertificate -> SubjectPublicKeyInfo
-  const bytes = new Uint8Array(derBuffer);
-  let offset = 0;
-
-  function readTagAndLength(pos) {
-    const tag = bytes[pos++];
-    let len = bytes[pos++];
-    if (len & 0x80) {
-      const numBytes = len & 0x7f;
-      len = 0;
-      for (let i = 0; i < numBytes; i++) {
-        len = (len << 8) | bytes[pos++];
-      }
+function readAsn1Element(bytes, pos) {
+  const tag = bytes[pos];
+  let cursor = pos + 1;
+  let len = bytes[cursor++];
+  if (len & 0x80) {
+    const numBytes = len & 0x7f;
+    len = 0;
+    for (let i = 0; i < numBytes; i++) {
+      len = (len << 8) | bytes[cursor++];
     }
-    return { tag, len, start: pos, end: pos + len };
   }
+  const start = cursor;
+  const end = start + len;
+  return { tag, len, start, end, headerStart: pos };
+}
 
-  // Outer SEQUENCE (Certificate)
-  const certSeq = readTagAndLength(offset);
-  // Inner SEQUENCE (TBSCertificate)
-  const tbsSeq = readTagAndLength(certSeq.start);
+function extractSubjectPublicKeyInfoFromX509(bytes) {
+  const certSeq = readAsn1Element(bytes, 0);
+  const tbsSeq = readAsn1Element(bytes, certSeq.start);
   let p = tbsSeq.start;
 
-  // Optional [0] version
+  // Optional [0] EXPLICIT version
   if (bytes[p] === 0xa0) {
-    p = readTagAndLength(p).end;
+    p = readAsn1Element(bytes, p).end;
   }
   // serialNumber
-  p = readTagAndLength(p).end;
+  p = readAsn1Element(bytes, p).end;
   // signature algorithm
-  p = readTagAndLength(p).end;
+  p = readAsn1Element(bytes, p).end;
   // issuer
-  p = readTagAndLength(p).end;
+  p = readAsn1Element(bytes, p).end;
   // validity
-  p = readTagAndLength(p).end;
+  p = readAsn1Element(bytes, p).end;
   // subject
-  p = readTagAndLength(p).end;
+  p = readAsn1Element(bytes, p).end;
 
-  // subjectPublicKeyInfo
-  const spki = readTagAndLength(p);
-  return bytes.slice(spki.start - 2 - (spki.len > 127 ? 1 + ((spki.len > 255 ? 2 : 1)) : 0), spki.end).buffer;
+  // subjectPublicKeyInfo (full TLV including tag + length)
+  const spki = readAsn1Element(bytes, p);
+  return bytes.slice(spki.headerStart, spki.end).buffer;
 }
 
 async function getGooglePublicKeys() {
@@ -118,7 +114,7 @@ async function getGooglePublicKeys() {
   if (!res) {
     res = await fetch(GOOGLE_CERTS_URL);
     if (!res.ok) {
-      throw new Error("Failed to fetch Firebase public certificates");
+      throw new Error(`Failed to fetch Firebase public certificates (HTTP ${res.status})`);
     }
     const headers = new Headers(res.headers);
     headers.set("Cache-Control", "public, max-age=3600");
@@ -151,10 +147,10 @@ async function verifyFirebaseIdToken(token, projectId) {
     throw new Error("Invalid issued-at claim");
   }
   if (payload.aud !== projectId) {
-    throw new Error("Invalid token audience");
+    throw new Error(`Invalid token audience: ${payload.aud}`);
   }
   if (payload.iss !== `https://securetoken.google.com/${projectId}`) {
-    throw new Error("Invalid token issuer");
+    throw new Error(`Invalid token issuer: ${payload.iss}`);
   }
   if (typeof payload.sub !== "string" || payload.sub.length === 0) {
     throw new Error("Missing token subject UID");
@@ -166,8 +162,8 @@ async function verifyFirebaseIdToken(token, projectId) {
     throw new Error("Matching signing certificate not found");
   }
 
-  const derCert = x509PemToDer(certPem);
-  const spkiDer = extractSubjectPublicKeyInfoFromX509(derCert);
+  const derBytes = x509PemToDer(certPem);
+  const spkiDer = extractSubjectPublicKeyInfoFromX509(derBytes);
 
   const cryptoKey = await crypto.subtle.importKey(
     "spki",
@@ -204,7 +200,8 @@ async function fetchFirestoreUserProfile(uid, projectId, apiKey) {
     return { exists: false };
   }
   if (!res.ok) {
-    throw new Error("Failed to verify user profile");
+    const errBody = await res.text().catch(() => "");
+    throw new Error(`Firestore read failed (HTTP ${res.status}): ${errBody.slice(0, 120)}`);
   }
 
   const docJson = await res.json();
@@ -264,8 +261,10 @@ export default {
       return jsonResponse({ success: false, message: "Method not allowed" }, 405, corsHeaders);
     }
 
+    let stage = "init";
+
     try {
-      // 1. Validate Bearer Token Header
+      stage = "auth_header";
       const authHeader = request.headers.get("Authorization") || "";
       if (!authHeader.startsWith("Bearer ")) {
         return jsonResponse({ success: false, message: "Unauthorized" }, 401, corsHeaders);
@@ -276,11 +275,12 @@ export default {
         return jsonResponse({ success: false, message: "Unauthorized" }, 401, corsHeaders);
       }
 
+      stage = "env_check";
       if (!env.FIREBASE_PROJECT_ID || !env.FIREBASE_API_KEY || !env.R2_PUBLIC_BASE_URL || !env.COVER_BUCKET) {
         return jsonResponse({ success: false, message: "Server configuration error" }, 500, corsHeaders);
       }
 
-      // 2. Verify Firebase ID Token & Extract True UID
+      stage = "verify_token";
       const decodedToken = await verifyFirebaseIdToken(idToken, env.FIREBASE_PROJECT_ID);
       const uid = decodedToken.sub;
 
@@ -288,12 +288,12 @@ export default {
         return jsonResponse({ success: false, message: "Email not verified" }, 403, corsHeaders);
       }
 
-      // 3. Rate Limiting per UID
+      stage = "rate_limit";
       if (!checkRateLimit(uid)) {
         return jsonResponse({ success: false, message: "Too many requests" }, 429, corsHeaders);
       }
 
-      // 4. Verify Firestore Profile Exists & Not Suspended
+      stage = "firestore_check";
       const profile = await fetchFirestoreUserProfile(uid, env.FIREBASE_PROJECT_ID, env.FIREBASE_API_KEY);
       if (!profile.exists) {
         return jsonResponse({ success: false, message: "User profile not found" }, 403, corsHeaders);
@@ -302,7 +302,7 @@ export default {
         return jsonResponse({ success: false, message: "Account suspended" }, 403, corsHeaders);
       }
 
-      // 5. Parse Multipart FormData & Validate Purpose + File
+      stage = "parse_formdata";
       const formData = await request.formData();
       const purpose = formData.get("purpose");
       if (purpose !== "coverPhoto") {
@@ -325,7 +325,7 @@ export default {
         return jsonResponse({ success: false, message: "Only JPEG image is allowed" }, 400, corsHeaders);
       }
 
-      // 6. Generate Unique Object Key under COVER/ and Upload to R2
+      stage = "r2_put";
       const { objectKey } = generateCoverObjectKey(imageField.name || "cover.jpg");
       const uploadedAt = new Date().toISOString();
 
@@ -355,13 +355,19 @@ export default {
         corsHeaders
       );
     } catch (err) {
-      console.error("Worker upload error:", err);
+      console.error(`Worker upload error at [${stage}]:`, err);
+      const detail = String(err?.message || "Unknown error").slice(0, 140);
       const isAuthError =
-        /token|signature|expired|audience|issuer|certificate/i.test(String(err?.message || ""));
+        stage === "verify_token" ||
+        /token|signature|expired|audience|issuer|certificate/i.test(detail);
+
       return jsonResponse(
         {
           success: false,
-          message: isAuthError ? "Authentication failed" : "Image upload failed"
+          stage,
+          message: isAuthError
+            ? `Authentication failed (${detail})`
+            : `Image upload failed [${stage}]: ${detail}`
         },
         isAuthError ? 401 : 500,
         corsHeaders
