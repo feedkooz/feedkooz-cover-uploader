@@ -10,3 +10,17 @@ ALLOWED_ORIGINS = "https://feedkooz.com,https://www.feedkooz.com,https://feedkoo
 [[r2_buckets]]
 binding = "COVER_BUCKET"
 bucket_name = "profilephoto"
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
+persist = true
+
+[observability.traces]
+enabled = false
+head_sampling_rate = 1
+persist = true
+
+[observability.issue_detection]
+enabled = false
